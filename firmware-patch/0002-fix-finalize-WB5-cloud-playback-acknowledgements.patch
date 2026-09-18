@@ -1,0 +1,375 @@
+From 4cd937ac0c55ea3ff5dbbe866ba657435f0cb942 Mon Sep 17 00:00:00 2001
+From: xiapitongx <2504161547@qq.com>
+Date: Fri, 18 Sep 2026 14:33:51 +0800
+Subject: [PATCH 2/2] fix: finalize WB5 cloud playback acknowledgements
+
+---
+ build-workbuddy.ps1           |  8 ++++++
+ configure-workbuddy-cloud.ps1 | 18 ++++++++++++-
+ main/application.cc           |  1 -
+ main/audio/audio_service.cc   | 12 +++++++--
+ main/audio/audio_service.h    |  3 ++-
+ main/cloud_message_client.cc  | 36 ++++++++++++++++++++++++-
+ main/cloud_message_client.h   |  8 ++++++
+ main/local_usb_bridge.cc      | 49 ++++++++++++++++++++++++++++++++---
+ main/local_usb_bridge.h       |  9 +++++++
+ 9 files changed, 134 insertions(+), 10 deletions(-)
+
+diff --git a/build-workbuddy.ps1 b/build-workbuddy.ps1
+index 2d70d85..c48a1e9 100644
+--- a/build-workbuddy.ps1
++++ b/build-workbuddy.ps1
+@@ -130,6 +130,14 @@ try {
+         $defaults = @('sdkconfig.defaults', 'sdkconfig.defaults.esp32s3', $profile.Defaults)
+         if (Test-Path -LiteralPath (Join-Path $workingRoot 'sdkconfig.defaults.workbuddy-cloud.local')) {
+             $defaults += 'sdkconfig.defaults.workbuddy-cloud.local'
++            # Kconfig defaults never override an existing sdkconfig. Use a
++            # fresh, cloud-specific generated config so endpoint/credential/CA
++            # changes are guaranteed to be applied on every private build.
++            $sdkconfig = "sdkconfig.workbuddy.$($profile.Name).cloud-local"
++            $generatedCloudConfig = Join-Path $workingRoot $sdkconfig
++            if (Test-Path -LiteralPath $generatedCloudConfig) {
++                Remove-Item -LiteralPath $generatedCloudConfig -Force
++            }
+         }
+         Write-Host "Building WorkBuddy firmware profile: $($profile.Name)"
+         & $toolchain.Python $toolchain.IdfPy "-B$buildDir" "-DSDKCONFIG=$sdkconfig" `
+diff --git a/configure-workbuddy-cloud.ps1 b/configure-workbuddy-cloud.ps1
+index 0fd2a9f..bd7fce5 100644
+--- a/configure-workbuddy-cloud.ps1
++++ b/configure-workbuddy-cloud.ps1
+@@ -9,11 +9,23 @@ param(
+     [string]$Username,
+     [Parameter(Mandatory = $true)]
+     [string]$Password,
+-    [string]$ClientId = ''
++    [string]$ClientId = '',
++    [string]$CaCertificate = ''
+ )
+ 
+ $ErrorActionPreference = 'Stop'
+ $destination = Join-Path $PSScriptRoot 'sdkconfig.defaults.workbuddy-cloud.local'
++if ($CaCertificate) {
++    $caPath = if ([IO.Path]::IsPathRooted($CaCertificate)) {
++        [IO.Path]::GetFullPath($CaCertificate)
++    } else {
++        [IO.Path]::GetFullPath((Join-Path $PSScriptRoot $CaCertificate))
++    }
++    if (-not (Test-Path -LiteralPath $caPath -PathType Leaf)) {
++        throw "CA certificate not found: $caPath"
++    }
++    $relativeCaPath = [IO.Path]::GetRelativePath($PSScriptRoot, $caPath).Replace('\', '/')
++}
+ foreach ($value in @($Endpoint, $DeviceId, $Username, $Password, $ClientId)) {
+     if ($value -match '["\r\n]') {
+         throw 'Cloud configuration values cannot contain quotes or line breaks.'
+@@ -28,6 +40,10 @@ $lines = @(
+     "CONFIG_WORKBUDDY_CLOUD_USERNAME=`"$Username`"",
+     "CONFIG_WORKBUDDY_CLOUD_PASSWORD=`"$Password`""
+ )
++if ($CaCertificate) {
++    $lines += 'CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE=y'
++    $lines += "CONFIG_MBEDTLS_CUSTOM_CERTIFICATE_BUNDLE_PATH=`"$relativeCaPath`""
++}
+ Set-Content -LiteralPath $destination -Value $lines -Encoding utf8
+ Write-Host "Created local firmware cloud configuration: $destination"
+ Write-Warning 'This file contains a device secret and is intentionally ignored by Git.'
+diff --git a/main/application.cc b/main/application.cc
+index 77523f8..0203bc7 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -545,7 +545,6 @@ void Application::InitializeProtocol() {
+                             // notification tail from waking the device back into listening.
+                             audio_service_.EnableWakeWordDetection(false);
+                             audio_service_.WaitForPlaybackQueueEmpty();
+-                            vTaskDelay(pdMS_TO_TICKS(200));
+                             SetDeviceState(kDeviceStateIdle);
+                         } else {
+                             SetDeviceState(kDeviceStateListening);
+diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
+index bd45c7d..d57d562 100644
+--- a/main/audio/audio_service.cc
++++ b/main/audio/audio_service.cc
+@@ -297,6 +297,7 @@ void AudioService::AudioOutputTask() {
+ 
+         auto task = std::move(audio_playback_queue_.front());
+         audio_playback_queue_.pop_front();
++        audio_output_active_ = true;
+         audio_queue_cv_.notify_all();
+         lock.unlock();
+ 
+@@ -308,6 +309,11 @@ void AudioService::AudioOutputTask() {
+ 
+         codec_->OutputData(task->pcm);
+ 
++        lock.lock();
++        audio_output_active_ = false;
++        audio_queue_cv_.notify_all();
++        lock.unlock();
++
+         /* Update the last output time */
+         last_output_time_ = std::chrono::steady_clock::now();
+         debug_statistics_.playback_count++;
+@@ -655,13 +661,15 @@ void AudioService::PlaySound(const std::string_view& ogg) {
+ 
+ bool AudioService::IsIdle() {
+     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+-    return audio_encode_queue_.empty() && audio_decode_queue_.empty() && audio_playback_queue_.empty() && audio_testing_queue_.empty();
++    return audio_encode_queue_.empty() && audio_decode_queue_.empty() && audio_playback_queue_.empty()
++        && audio_testing_queue_.empty() && !audio_output_active_;
+ }
+ 
+ void AudioService::WaitForPlaybackQueueEmpty() {
+     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+     audio_queue_cv_.wait(lock, [this]() { 
+-        return service_stopped_ || (audio_decode_queue_.empty() && audio_playback_queue_.empty()); 
++        return service_stopped_ ||
++            (audio_decode_queue_.empty() && audio_playback_queue_.empty() && !audio_output_active_);
+     });
+ }
+ 
+diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
+index 99db546..eda2db7 100644
+--- a/main/audio/audio_service.h
++++ b/main/audio/audio_service.h
+@@ -171,6 +171,7 @@ private:
+     std::deque<std::unique_ptr<AudioStreamPacket>> audio_testing_queue_;
+     std::deque<std::unique_ptr<AudioTask>> audio_encode_queue_;
+     std::deque<std::unique_ptr<AudioTask>> audio_playback_queue_;
++    bool audio_output_active_ = false;
+     // For server AEC
+     std::deque<uint32_t> timestamp_queue_;
+ 
+@@ -192,4 +193,4 @@ private:
+     void CheckAndUpdateAudioPowerState();
+ };
+ 
+-#endif
+\ No newline at end of file
++#endif
+diff --git a/main/cloud_message_client.cc b/main/cloud_message_client.cc
+index 715a7ad..3d5095c 100644
+--- a/main/cloud_message_client.cc
++++ b/main/cloud_message_client.cc
+@@ -20,6 +20,7 @@ namespace {
+ constexpr int kMqttTlsPort = 8883;
+ constexpr int kReconnectDelayMs = 5000;
+ constexpr size_t kMaxCommandBytes = 4096;
++constexpr size_t kMaxQueuedCommands = 16;
+ 
+ bool IsSafeTopic(const std::string& topic) {
+     return !topic.empty() && topic.size() <= 256 &&
+@@ -78,6 +79,8 @@ void CloudMessageClient::Start() {
+         return;
+     }
+     configured_ = true;
++    xTaskCreate([](void* arg) { static_cast<CloudMessageClient*>(arg)->ProcessCommands(); },
++                "workbuddy_cmd", 8192, this, 2, &command_task_);
+     xTaskCreate([](void* arg) { static_cast<CloudMessageClient*>(arg)->Run(); },
+                 "workbuddy_cloud", 6144, this, 2, nullptr);
+ #else
+@@ -85,6 +88,24 @@ void CloudMessageClient::Start() {
+ #endif
+ }
+ 
++void CloudMessageClient::ProcessCommands() {
++    while (true) {
++        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
++        while (true) {
++            std::string payload;
++            {
++                std::lock_guard<std::mutex> lock(command_mutex_);
++                if (command_queue_.empty()) {
++                    break;
++                }
++                payload = std::move(command_queue_.front());
++                command_queue_.pop_front();
++            }
++            LocalUsbBridge::GetInstance().HandleExternalMessage(payload);
++        }
++    }
++}
++
+ bool CloudMessageClient::LoadConfiguration() {
+ #if CONFIG_WORKBUDDY_CLOUD_ENABLED
+     Settings settings("workbuddy_cloud", false);
+@@ -200,7 +221,20 @@ void CloudMessageClient::HandleMessage(const std::string& topic, const std::stri
+     if (topic != command_topic_ || payload.empty() || payload.size() > kMaxCommandBytes) {
+         return;
+     }
+-    LocalUsbBridge::GetInstance().HandleExternalMessage(payload);
++    {
++        std::lock_guard<std::mutex> lock(command_mutex_);
++        if (command_queue_.size() >= kMaxQueuedCommands) {
++            ESP_LOGW(TAG, "WorkBuddy command queue is full");
++            return;
++        }
++        command_queue_.push_back(payload);
++    }
++    // Never execute audio/session work or publish a reply from inside the MQTT
++    // network callback. Some MQTT backends are not re-entrant and would
++    // periodically disconnect with a protocol error under status polling.
++    if (command_task_) {
++        xTaskNotifyGive(command_task_);
++    }
+ }
+ 
+ bool CloudMessageClient::PublishReply(const std::string& payload) {
+diff --git a/main/cloud_message_client.h b/main/cloud_message_client.h
+index 231789b..301759b 100644
+--- a/main/cloud_message_client.h
++++ b/main/cloud_message_client.h
+@@ -1,10 +1,14 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <deque>
+ #include <memory>
+ #include <mutex>
+ #include <string>
+ 
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++
+ class Mqtt;
+ 
+ // Independent WorkBuddy push channel. It intentionally does not share the
+@@ -22,6 +26,9 @@ public:
+ private:
+     std::unique_ptr<Mqtt> mqtt_;
+     std::mutex mqtt_mutex_;
++    std::mutex command_mutex_;
++    std::deque<std::string> command_queue_;
++    TaskHandle_t command_task_ = nullptr;
+     std::atomic<bool> started_{false};
+     std::atomic<bool> configured_{false};
+     std::atomic<bool> connected_{false};
+@@ -33,6 +40,7 @@ private:
+     std::string event_topic_;
+ 
+     void Run();
++    void ProcessCommands();
+     bool LoadConfiguration();
+     bool Connect();
+     void HandleMessage(const std::string& topic, const std::string& payload);
+diff --git a/main/local_usb_bridge.cc b/main/local_usb_bridge.cc
+index da2d62d..3623bef 100644
+--- a/main/local_usb_bridge.cc
++++ b/main/local_usb_bridge.cc
+@@ -17,6 +17,7 @@
+ 
+ #include <cstdio>
+ #include <cstring>
++#include <algorithm>
+ #include <vector>
+ 
+ #ifndef BOARD_TYPE
+@@ -48,6 +49,34 @@ void LocalUsbBridge::HandleExternalMessage(const std::string& payload) {
+     Handle(payload);
+ }
+ 
++void LocalUsbBridge::SendReplyPayload(const std::string& payload) {
++    printf("\nWBJSON %s\n", payload.c_str());
++    fflush(stdout);
++    CloudMessageClient::GetInstance().PublishReply(payload);
++}
++
++bool LocalUsbBridge::ReplayOrMarkPending(const std::string& id) {
++    std::string cached;
++    {
++        std::lock_guard<std::mutex> lock(request_mutex_);
++        const auto it = std::find_if(
++            recent_replies_.begin(), recent_replies_.end(),
++            [&id](const auto& entry) { return entry.first == id; });
++        if (it != recent_replies_.end()) {
++            cached = it->second;
++        } else if (pending_request_ids_.find(id) != pending_request_ids_.end()) {
++            // The original request is still executing. Its eventual reply will
++            // acknowledge every QoS1 delivery of the same request id.
++            return true;
++        } else {
++            pending_request_ids_.insert(id);
++            return false;
++        }
++    }
++    SendReplyPayload(cached);
++    return true;
++}
++
+ void LocalUsbBridge::Reply(const std::string& id, const char* type, const char* error) {
+     auto root = cJSON_CreateObject();
+     cJSON_AddStringToObject(root, "id", id.c_str());
+@@ -63,9 +92,18 @@ void LocalUsbBridge::Reply(const std::string& id, const char* type, const char*
+     }
+     char* json = cJSON_PrintUnformatted(root);
+     if (json) {
+-        printf("\nWBJSON %s\n", json);
+-        fflush(stdout);
+-        CloudMessageClient::GetInstance().PublishReply(json);
++        const std::string payload(json);
++        {
++            std::lock_guard<std::mutex> lock(request_mutex_);
++            pending_request_ids_.erase(id);
++            recent_replies_.emplace_back(id, payload);
++            // The bridge is request/response sequential, so a small replay
++            // window is sufficient and avoids unbounded RAM use on the ESP32.
++            while (recent_replies_.size() > 16) {
++                recent_replies_.pop_front();
++            }
++        }
++        SendReplyPayload(payload);
+         cJSON_free(json);
+     }
+     cJSON_Delete(root);
+@@ -172,6 +210,10 @@ void LocalUsbBridge::Handle(const std::string& line) {
+         cJSON_Delete(root);
+         return;
+     }
++    if (ReplayOrMarkPending(id)) {
++        cJSON_Delete(root);
++        return;
++    }
+ 
+     auto& app = Application::GetInstance();
+     if (op == "status") {
+@@ -294,7 +336,6 @@ void LocalUsbBridge::Handle(const std::string& line) {
+             Reply(id, "error", "session_inactive");
+         } else {
+             app.GetAudioService().WaitForPlaybackQueueEmpty();
+-            vTaskDelay(pdMS_TO_TICKS(150));
+             app.Schedule([this, id, session]() {
+                 if (!active_ || session != session_) {
+                     Reply(id, "error", "interrupted");
+diff --git a/main/local_usb_bridge.h b/main/local_usb_bridge.h
+index f1242e5..513e0f3 100644
+--- a/main/local_usb_bridge.h
++++ b/main/local_usb_bridge.h
+@@ -2,7 +2,11 @@
+ 
+ #include <atomic>
+ #include <cstdint>
++#include <deque>
++#include <mutex>
+ #include <string>
++#include <unordered_set>
++#include <utility>
+ 
+ enum class UsbBridgeMode : int {
+     None,
+@@ -37,8 +41,13 @@ private:
+     int sequence_ = 0;
+     bool listen_after_ = false;
+     std::string completion_id_;
++    std::mutex request_mutex_;
++    std::unordered_set<std::string> pending_request_ids_;
++    std::deque<std::pair<std::string, std::string>> recent_replies_;
+ 
+     void Run();
+     void Handle(const std::string& line);
+     void Reply(const std::string& id, const char* type, const char* error = nullptr);
++    void SendReplyPayload(const std::string& payload);
++    bool ReplayOrMarkPending(const std::string& id);
+ };
+-- 
+2.52.0.windows.1
+

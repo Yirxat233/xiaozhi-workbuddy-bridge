@@ -1,0 +1,7 @@
+user wb5-206ef19f6554-device
+topic read workbuddy/v1/devices/wb5-206ef19f6554/commands
+topic write workbuddy/v1/devices/wb5-206ef19f6554/events
+
+user wb5-206ef19f6554-bridge
+topic write workbuddy/v1/devices/wb5-206ef19f6554/commands
+topic read workbuddy/v1/devices/wb5-206ef19f6554/events

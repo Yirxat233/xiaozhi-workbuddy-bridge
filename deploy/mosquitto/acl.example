@@ -1,0 +1,9 @@
+# Replace the sample device id and usernames before deployment.
+
+user workbuddy-device-001-device
+topic read workbuddy/v1/devices/workbuddy-device-001/commands
+topic write workbuddy/v1/devices/workbuddy-device-001/events
+
+user workbuddy-device-001-bridge
+topic write workbuddy/v1/devices/workbuddy-device-001/commands
+topic read workbuddy/v1/devices/workbuddy-device-001/events

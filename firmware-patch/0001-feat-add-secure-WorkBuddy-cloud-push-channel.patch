@@ -1,0 +1,1464 @@
+From 37cf1beec64a9353be50d7ed1296f53da1872621 Mon Sep 17 00:00:00 2001
+From: xiapitongx <2504161547@qq.com>
+Date: Sat, 12 Sep 2026 15:38:29 +0800
+Subject: [PATCH 1/2] feat: add secure WorkBuddy cloud push channel
+
+---
+ .gitignore                                   |   4 +
+ WORKBUDDY_CLOUD.md                           |  30 ++
+ WORKBUDDY_FLASH_README.txt                   |  39 +++
+ WORKBUDDY_USB.md                             |  31 ++
+ build-workbuddy.ps1                          | 152 +++++++++
+ configure-workbuddy-cloud.ps1                |  33 ++
+ main/CMakeLists.txt                          |   2 +
+ main/Kconfig.projbuild                       |  43 +++
+ main/application.cc                          |  72 +++-
+ main/application.h                           |  13 +-
+ main/boards/taiji-pi-s3/config.json          |   8 +-
+ main/boards/viewe-smartring-plus/config.json |   2 +-
+ main/cloud_message_client.cc                 | 212 ++++++++++++
+ main/cloud_message_client.h                  |  39 +++
+ main/device_state_machine.cc                 |   6 +-
+ main/local_usb_bridge.cc                     | 328 +++++++++++++++++++
+ main/local_usb_bridge.h                      |  44 +++
+ main/main.cc                                 |   4 +
+ package-workbuddy.ps1                        |  81 +++++
+ sdkconfig.defaults.workbuddy-taiji-pdm       |  10 +
+ sdkconfig.defaults.workbuddy-viewe           |  13 +
+ 21 files changed, 1155 insertions(+), 11 deletions(-)
+ create mode 100644 WORKBUDDY_CLOUD.md
+ create mode 100644 WORKBUDDY_FLASH_README.txt
+ create mode 100644 WORKBUDDY_USB.md
+ create mode 100644 build-workbuddy.ps1
+ create mode 100644 configure-workbuddy-cloud.ps1
+ create mode 100644 main/cloud_message_client.cc
+ create mode 100644 main/cloud_message_client.h
+ create mode 100644 main/local_usb_bridge.cc
+ create mode 100644 main/local_usb_bridge.h
+ create mode 100644 package-workbuddy.ps1
+ create mode 100644 sdkconfig.defaults.workbuddy-taiji-pdm
+ create mode 100644 sdkconfig.defaults.workbuddy-viewe
+
+diff --git a/.gitignore b/.gitignore
+index 5326d47..5e3cc52 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -2,11 +2,15 @@ tmp/
+ components/
+ managed_components/
+ build/
++/build-*/
++build-workbuddy-*/
+ dist/
+ .vscode/
+ .devcontainer/
+ sdkconfig.old
+ sdkconfig
++sdkconfig.workbuddy.*
++sdkconfig.defaults.workbuddy-cloud.local
+ dependencies.lock
+ .env
+ releases/
+diff --git a/WORKBUDDY_CLOUD.md b/WORKBUDDY_CLOUD.md
+new file mode 100644
+index 0000000..ebfcda1
+--- /dev/null
++++ b/WORKBUDDY_CLOUD.md
+@@ -0,0 +1,30 @@
++# WorkBuddy 独立公网主动消息通道
++
++本分支在原固件上增加第二条 MQTT/TLS 出站连接，用于接收 WorkBuddy 主动播报、提问和命令音频。原小智 WebSocket/MQTT+UDP、语音唤醒、ASR/LLM/TTS、设备 MCP、OTA、显示、按键、麦克风及 USB 调试逻辑均未替换或删除。
++
++## 安全边界
++
++- 固件只接受 `mqtts://域名:8883`，底层 ESP MQTT 客户端会校验 Broker 证书。
++- 默认命令 Topic：`workbuddy/v1/devices/<device-id>/commands`。
++- 默认事件 Topic：`workbuddy/v1/devices/<device-id>/events`。
++- MQTT 使用 QoS 1；命令帧上限 4096 字节。
++- endpoint 为空时新增通道不启动，固件行为与原版一致。
++- USB WorkBuddy 通道保留为诊断和回退路径。
++
++## 配置与构建
++
++不要将设备密码提交到 Git。使用本地脚本生成已被 `.gitignore` 排除的配置：
++
++```powershell
++.\configure-workbuddy-cloud.ps1 `
++  -Endpoint "mqtts://mqtt.example.com:8883" `
++  -DeviceId "workbuddy-device-001" `
++  -Username "workbuddy-device-001-device" `
++  -Password "DEVICE_SECRET"
++
++.\build-workbuddy.ps1 -Board taiji-pi-s3-pdm
++```
++
++构建脚本支持仓库旁的 `fwb` 工具链及默认安装在 `C:\Espressif` 的 ESP-IDF 5.5。若源码路径含中文，会自动从 ASCII 临时副本构建，并把可烧录产物复制回正常构建目录。
++
++完整 Broker ACL、Bridge 环境变量和跨公网验收说明位于配套 WorkBuddy Bridge 项目的 `CLOUD_MQTT_GUIDE.md`。
+diff --git a/WORKBUDDY_FLASH_README.txt b/WORKBUDDY_FLASH_README.txt
+new file mode 100644
+index 0000000..21ea4e4
+--- /dev/null
++++ b/WORKBUDDY_FLASH_README.txt
+@@ -0,0 +1,39 @@
++小智 × WorkBuddy USB 固件（客户 smart-ring-pluss 工程）
++版本：wb5
++
++一、先按硬件选目录，不能混刷
++
++1. 01-viewe-smartring-plus-new-hardware
++   新版圆形硬件：带喇叭、带电池。
++   工程目标：viewe-smartring-plus
++   屏幕配置：SMARTRING_PLUS_USE_NEW_LCD=1
++
++2. 02-taiji-pi-s3-pdm-old-hardware
++   老版圆形硬件：磁吸供电。
++   工程目标：taiji-pi-s3
++   麦克风配置：I2S_TYPE_PDM
++
++二、推荐烧录方式
++
++使用乐鑫 Flash Download Tool，芯片选择 ESP32-S3：
++- 选择对应目录中的 merged-flash-16MB.bin
++- 烧录地址填写 0x0
++- Flash 大小选择 16MB
++- SPI 模式 DIO，频率 80MHz
++- 烧录前确认选择的目录与实物硬件一致
++
++如果使用 ESP-IDF/esptool，可在对应目录执行 flash_args 中的分区参数。
++
++三、功能说明
++
++- WorkBuddy 任务完成时，通过 USB 在设备本地播放简短提示，只播报“某某项目已完成”。
++- 本地完成提示不会开启云端会话，因此设备播报后回到待机，不应停在“聆听中”。
++- 用户语音提问仍可走小智云端会话。
++- USB 控制协议及开发编译说明见源码中的 WORKBUDDY_USB.md。
++
++四、完整性校验
++
++SHA256SUMS.txt 包含交付包内所有文件的 SHA-256。烧录前可用 Windows PowerShell：
++Get-FileHash .\merged-flash-16MB.bin -Algorithm SHA256
++
++核对哈希不一致时不要烧录，请重新获取文件。
+diff --git a/WORKBUDDY_USB.md b/WORKBUDDY_USB.md
+new file mode 100644
+index 0000000..c310f36
+--- /dev/null
++++ b/WORKBUDDY_USB.md
+@@ -0,0 +1,31 @@
++# WorkBuddy USB integration
++
++This customer source tree keeps both original hardware targets and adds the verified WorkBuddy
++USB transport.
++
++## Hardware profiles
++
++- `viewe-smartring-plus`: new circular board with speaker and battery. The display selector
++  `SMARTRING_PLUS_USE_NEW_LCD` remains `1` for the new panel.
++- `taiji-pi-s3-pdm`: old magnetic-powered board. The PDM branch is selected with
++  `CONFIG_TAIJIPAI_I2S_TYPE_PDM=y`.
++
++## Build on Windows
++
++From this directory:
++
++```powershell
++.\build-workbuddy.ps1 -Board all
++```
++
++Build only one profile by passing `viewe-smartring-plus` or `taiji-pi-s3-pdm` to `-Board`.
++
++## USB protocol
++
++The host sends one newline-delimited frame beginning with `WB:` followed by JSON. Supported
++operations are `status`, `speak_request`, `audio`, `tts_stop`, `ask_request`, `input_audio`,
++`input_stop`, and `cancel`. Device responses are emitted as `WBJSON` lines.
++
++Task-completion announcements use local Opus playback. They do not open a Xiaozhi cloud turn and
++therefore do not leave the device in listening mode. Voice questions can use `ask_request` to feed
++host-generated Opus into a normal cloud conversation.
+diff --git a/build-workbuddy.ps1 b/build-workbuddy.ps1
+new file mode 100644
+index 0000000..2d70d85
+--- /dev/null
++++ b/build-workbuddy.ps1
+@@ -0,0 +1,152 @@
++param(
++    [ValidateSet('all', 'viewe-smartring-plus', 'taiji-pi-s3-pdm')]
++    [string]$Board = 'all',
++    [ValidateSet('build', 'fullclean')]
++    [string]$Action = 'build',
++    [string]$AsciiBuildRoot = 'C:\workbuddy-firmware-build'
++)
++
++$ErrorActionPreference = 'Stop'
++$projectRoot = $PSScriptRoot
++$env:IDF_TARGET = 'esp32s3'
++$env:PYTHONIOENCODING = 'utf-8'
++$env:PYTHONUTF8 = '1'
++$env:IDF_CCACHE_ENABLE = '0'
++$env:CCACHE_DISABLE = '1'
++
++function Resolve-IdfToolchain {
++    $siblingRoot = Join-Path (Split-Path $projectRoot -Parent) 'fwb'
++    $candidates = @(
++        @{ Idf = (Join-Path $siblingRoot 'idf'); Tools = (Join-Path $siblingRoot 'tools') },
++        @{ Idf = 'C:\Espressif\esp-idf-v5.5.2'; Tools = 'C:\Espressif\idf-tools-v5.5.2' }
++    )
++    foreach ($candidate in $candidates) {
++        $idfPy = Join-Path $candidate.Idf 'tools\idf.py'
++        $pythonEnv = Join-Path $candidate.Tools 'python_env'
++        if (-not (Test-Path -LiteralPath $pythonEnv)) {
++            continue
++        }
++        $python = Get-ChildItem -LiteralPath $pythonEnv -Directory -Filter 'idf5.5_py*_env' |
++            Sort-Object Name -Descending |
++            ForEach-Object { Join-Path $_.FullName 'Scripts\python.exe' } |
++            Where-Object { Test-Path -LiteralPath $_ } |
++            Select-Object -First 1
++        if ((Test-Path -LiteralPath $idfPy) -and $python) {
++            return @{ Idf = $candidate.Idf; Tools = $candidate.Tools; Python = $python; IdfPy = $idfPy }
++        }
++    }
++    throw 'ESP-IDF 5.5 toolchain was not found beside the project or under C:\Espressif.'
++}
++
++function Copy-BuildArtifacts {
++    param([string]$SourceBuild, [string]$DestinationBuild, [string]$AssetsFile)
++
++    $required = @(
++        'bootloader\bootloader.bin',
++        'partition_table\partition-table.bin',
++        'ota_data_initial.bin',
++        'xiaozhi.bin',
++        $AssetsFile,
++        'flash_args',
++        'flasher_args.json'
++    )
++    foreach ($relative in $required) {
++        $source = Join-Path $SourceBuild $relative
++        if (-not (Test-Path -LiteralPath $source)) {
++            throw "Missing build artifact: $source"
++        }
++        $destination = Join-Path $DestinationBuild $relative
++        New-Item -ItemType Directory -Force -Path (Split-Path $destination -Parent) | Out-Null
++        Copy-Item -LiteralPath $source -Destination $destination -Force
++    }
++}
++
++$toolchain = Resolve-IdfToolchain
++$env:IDF_PATH = $toolchain.Idf
++$env:IDF_TOOLS_PATH = $toolchain.Tools
++
++$toolExports = & $toolchain.Python (Join-Path $env:IDF_PATH 'tools\idf_tools.py') export --format key-value
++if ($LASTEXITCODE -ne 0) {
++    throw 'ESP-IDF environment export failed'
++}
++foreach ($entry in $toolExports) {
++    if ($entry -match '^([A-Z_]+)=(.*)$') {
++        $name = $Matches[1]
++        $value = $Matches[2]
++        if ($name -eq 'PATH') {
++            $value = $value.Replace('%PATH%', $env:PATH)
++        }
++        [Environment]::SetEnvironmentVariable($name, $value, 'Process')
++    }
++}
++
++# Xtensa cannot reliably consume response files containing non-ASCII Windows
++# user names. Build from a disposable ASCII-only mirror in that case, then copy
++# only the flashable artifacts back into the project build directories.
++$workingRoot = $projectRoot
++$usingMirror = $projectRoot -match '[^\x00-\x7F]'
++if ($usingMirror) {
++    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
++    $workingRoot = Join-Path $AsciiBuildRoot "source-$stamp-$PID"
++    New-Item -ItemType Directory -Force -Path $workingRoot | Out-Null
++    $excluded = Get-ChildItem -LiteralPath $projectRoot -Directory |
++        Where-Object { $_.Name -eq '.git' -or $_.Name -eq 'managed_components' -or $_.Name -like 'build*' } |
++        ForEach-Object FullName
++    $copyArgs = @($projectRoot, $workingRoot, '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP')
++    if ($excluded) {
++        $copyArgs += '/XD'
++        $copyArgs += $excluded
++    }
++    & robocopy.exe @copyArgs | Out-Host
++    if ($LASTEXITCODE -gt 7) {
++        throw "Unable to create ASCII build mirror (robocopy exit code $LASTEXITCODE)"
++    }
++    Write-Host "Using ASCII build mirror: $workingRoot"
++}
++
++$profiles = @(
++    @{
++        Name = 'viewe-smartring-plus'
++        BoardType = 'viewe-smartring-plus'
++        Defaults = 'sdkconfig.defaults.workbuddy-viewe'
++        Assets = 'expression_assets.bin'
++    },
++    @{
++        Name = 'taiji-pi-s3-pdm'
++        BoardType = 'taiji-pi-s3'
++        Defaults = 'sdkconfig.defaults.workbuddy-taiji-pdm'
++        Assets = 'generated_assets.bin'
++    }
++)
++if ($Board -ne 'all') {
++    $profiles = $profiles | Where-Object { $_.Name -eq $Board }
++}
++
++Push-Location $workingRoot
++try {
++    foreach ($profile in $profiles) {
++        $buildDir = "build-workbuddy-$($profile.Name)"
++        $sdkconfig = "sdkconfig.workbuddy.$($profile.Name)"
++        $defaults = @('sdkconfig.defaults', 'sdkconfig.defaults.esp32s3', $profile.Defaults)
++        if (Test-Path -LiteralPath (Join-Path $workingRoot 'sdkconfig.defaults.workbuddy-cloud.local')) {
++            $defaults += 'sdkconfig.defaults.workbuddy-cloud.local'
++        }
++        Write-Host "Building WorkBuddy firmware profile: $($profile.Name)"
++        & $toolchain.Python $toolchain.IdfPy "-B$buildDir" "-DSDKCONFIG=$sdkconfig" `
++            "-DSDKCONFIG_DEFAULTS=$($defaults -join ';')" "-DBOARD_NAME=$($profile.Name)" `
++            "-DBOARD_TYPE=$($profile.BoardType)" $Action
++        if ($LASTEXITCODE -ne 0) {
++            throw "Firmware $Action failed for $($profile.Name)"
++        }
++        if ($usingMirror -and $Action -eq 'build') {
++            Copy-BuildArtifacts -SourceBuild (Join-Path $workingRoot $buildDir) `
++                -DestinationBuild (Join-Path $projectRoot $buildDir) -AssetsFile $profile.Assets
++        }
++    }
++} finally {
++    Pop-Location
++}
++
++if ($usingMirror) {
++    Write-Host "Build mirror retained for diagnostics: $workingRoot"
++}
+diff --git a/configure-workbuddy-cloud.ps1 b/configure-workbuddy-cloud.ps1
+new file mode 100644
+index 0000000..0fd2a9f
+--- /dev/null
++++ b/configure-workbuddy-cloud.ps1
+@@ -0,0 +1,33 @@
++param(
++    [Parameter(Mandatory = $true)]
++    [ValidatePattern('^mqtts://[^/:]+:8883$')]
++    [string]$Endpoint,
++    [Parameter(Mandatory = $true)]
++    [ValidatePattern('^[A-Za-z0-9._-]{1,64}$')]
++    [string]$DeviceId,
++    [Parameter(Mandatory = $true)]
++    [string]$Username,
++    [Parameter(Mandatory = $true)]
++    [string]$Password,
++    [string]$ClientId = ''
++)
++
++$ErrorActionPreference = 'Stop'
++$destination = Join-Path $PSScriptRoot 'sdkconfig.defaults.workbuddy-cloud.local'
++foreach ($value in @($Endpoint, $DeviceId, $Username, $Password, $ClientId)) {
++    if ($value -match '["\r\n]') {
++        throw 'Cloud configuration values cannot contain quotes or line breaks.'
++    }
++}
++
++$lines = @(
++    'CONFIG_WORKBUDDY_CLOUD_ENABLED=y',
++    "CONFIG_WORKBUDDY_CLOUD_ENDPOINT=`"$Endpoint`"",
++    "CONFIG_WORKBUDDY_CLOUD_DEVICE_ID=`"$DeviceId`"",
++    "CONFIG_WORKBUDDY_CLOUD_CLIENT_ID=`"$ClientId`"",
++    "CONFIG_WORKBUDDY_CLOUD_USERNAME=`"$Username`"",
++    "CONFIG_WORKBUDDY_CLOUD_PASSWORD=`"$Password`""
++)
++Set-Content -LiteralPath $destination -Value $lines -Encoding utf8
++Write-Host "Created local firmware cloud configuration: $destination"
++Write-Warning 'This file contains a device secret and is intentionally ignored by Git.'
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index e353260..36e4f05 100644
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -32,6 +32,8 @@ set(SOURCES "audio/audio_codec.cc"
+             "mcp_server.cc"
+             "system_info.cc"
+             "application.cc"
++            "local_usb_bridge.cc"
++            "cloud_message_client.cc"
+             "ota.cc"
+             "settings.cc"
+             "device_state_machine.cc"
+diff --git a/main/Kconfig.projbuild b/main/Kconfig.projbuild
+index 58ad3ed..38e696a 100644
+--- a/main/Kconfig.projbuild
++++ b/main/Kconfig.projbuild
+@@ -6,6 +6,49 @@ config OTA_URL
+     help
+         The application will access this URL to check for new firmwares and server address.
+ 
++menu "WorkBuddy Cloud Push"
++
++config WORKBUDDY_CLOUD_ENABLED
++    bool "Enable independent WorkBuddy MQTT push channel"
++    default n
++    help
++        Keeps all original Xiaozhi functions and adds a second outbound MQTT/TLS
++        connection for proactive WorkBuddy notifications. An empty endpoint leaves
++        the channel inactive, so existing behavior is unchanged.
++
++config WORKBUDDY_CLOUD_ENDPOINT
++    string "MQTT/TLS endpoint"
++    default ""
++    depends on WORKBUDDY_CLOUD_ENABLED
++    help
++        Public broker in mqtts://hostname:8883 or hostname:8883 form. Port 8883
++        is required so the ESP network adapter validates the broker certificate.
++
++config WORKBUDDY_CLOUD_DEVICE_ID
++    string "WorkBuddy device id override"
++    default ""
++    depends on WORKBUDDY_CLOUD_ENABLED
++    help
++        Leave empty to use the board UUID. Allowed characters: letters, digits,
++        dot, underscore and hyphen.
++
++config WORKBUDDY_CLOUD_CLIENT_ID
++    string "MQTT client id override"
++    default ""
++    depends on WORKBUDDY_CLOUD_ENABLED
++
++config WORKBUDDY_CLOUD_USERNAME
++    string "MQTT username"
++    default ""
++    depends on WORKBUDDY_CLOUD_ENABLED
++
++config WORKBUDDY_CLOUD_PASSWORD
++    string "MQTT password"
++    default ""
++    depends on WORKBUDDY_CLOUD_ENABLED
++
++endmenu
++
+ choice
+     prompt "Flash Assets"
+     default FLASH_DEFAULT_ASSETS if !USE_EMOTE_MESSAGE_STYLE
+diff --git a/main/application.cc b/main/application.cc
+index d69d43d..77523f8 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -1,4 +1,5 @@
+ #include "application.h"
++#include "local_usb_bridge.h"
+ #include "board.h"
+ #include "display.h"
+ #include "system_info.h"
+@@ -219,6 +220,11 @@ void Application::Run() {
+ 
+         if (bits & MAIN_EVENT_SEND_AUDIO) {
+             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
++                // During a USB-injected turn, send only host audio. Microphone frames would
++                // otherwise be mixed into the synthetic user message.
++                if (external_audio_input_) {
++                    continue;
++                }
+                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
+                     break;
+                 }
+@@ -512,6 +518,8 @@ void Application::InitializeProtocol() {
+     protocol_->OnAudioChannelClosed([this, &board]() {
+         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+         Schedule([this]() {
++            external_audio_input_ = false;
++            LocalUsbBridge::GetInstance().OnCloudRequestFailed("audio_channel_closed");
+             auto display = Board::GetInstance().GetDisplay();
+             display->SetChatMessage("system", "");
+             SetDeviceState(kDeviceStateIdle);
+@@ -527,16 +535,23 @@ void Application::InitializeProtocol() {
+                 Schedule([this]() {
+                     aborted_ = false;
+                     SetDeviceState(kDeviceStateSpeaking);
++                    LocalUsbBridge::GetInstance().OnCloudReplyStarted();
+                 });
+             } else if (strcmp(state->valuestring, "stop") == 0) {
+                 Schedule([this]() {
+                     if (GetDeviceState() == kDeviceStateSpeaking) {
+                         if (listening_mode_ == kListeningModeManualStop) {
++                            // Drain the speaker before re-enabling WakeNet. This prevents the
++                            // notification tail from waking the device back into listening.
++                            audio_service_.EnableWakeWordDetection(false);
++                            audio_service_.WaitForPlaybackQueueEmpty();
++                            vTaskDelay(pdMS_TO_TICKS(200));
+                             SetDeviceState(kDeviceStateIdle);
+                         } else {
+                             SetDeviceState(kDeviceStateListening);
+                         }
+                     }
++                    LocalUsbBridge::GetInstance().OnCloudReplyFinished();
+                 });
+             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
+                 auto text = cJSON_GetObjectItem(root, "text");
+@@ -911,8 +926,12 @@ void Application::HandleStateChangedEvent() {
+ 
+             if (listening_mode_ != kListeningModeRealtime) {
+                 audio_service_.EnableVoiceProcessing(false);
+-                // Only AFE wake word can be detected in speaking mode
+-                audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
++                // Ordinary chat keeps barge-in. USB cloud input disables it so the device
++                // cannot hear its own answer and return to listening unexpectedly.
++                const bool allow_barge_in =
++                    !LocalUsbBridge::GetInstance().IsCloudInputActive() &&
++                    audio_service_.IsAfeWakeWord();
++                audio_service_.EnableWakeWordDetection(allow_barge_in);
+             }
+             audio_service_.ResetDecoder();
+             break;
+@@ -935,6 +954,10 @@ void Application::Schedule(std::function<void()>&& callback) {
+ }
+ 
+ void Application::AbortSpeaking(AbortReason reason) {
++    if (LocalUsbBridge::GetInstance().IsLocalPlaybackActive()) {
++        LocalUsbBridge::GetInstance().Cancel();
++        return;
++    }
+     ESP_LOGI(TAG, "Abort speaking");
+     aborted_ = true;
+     if (protocol_) {
+@@ -942,6 +965,50 @@ void Application::AbortSpeaking(AbortReason reason) {
+     }
+ }
+ 
++void Application::BeginExternalAudioInput(std::function<void(bool)>&& on_ready) {
++    if (!protocol_ || GetDeviceState() != kDeviceStateIdle || external_audio_input_.exchange(true)) {
++        on_ready(false);
++        return;
++    }
++
++    SetDeviceState(kDeviceStateConnecting);
++    Schedule([this, on_ready = std::move(on_ready)]() mutable {
++        if (!protocol_ || GetDeviceState() != kDeviceStateConnecting ||
++            (!protocol_->IsAudioChannelOpened() && !protocol_->OpenAudioChannel())) {
++            external_audio_input_ = false;
++            SetDeviceState(kDeviceStateIdle);
++            on_ready(false);
++            return;
++        }
++
++        listening_mode_ = kListeningModeManualStop;
++        SetDeviceState(kDeviceStateListening);
++        Schedule([this, on_ready = std::move(on_ready)]() mutable {
++            on_ready(external_audio_input_ && GetDeviceState() == kDeviceStateListening);
++        });
++    });
++}
++
++bool Application::SendExternalAudio(std::unique_ptr<AudioStreamPacket> packet) {
++    return external_audio_input_ && protocol_ && GetDeviceState() == kDeviceStateListening &&
++           protocol_->SendAudio(std::move(packet));
++}
++
++void Application::FinishExternalAudioInput() {
++    if (!external_audio_input_.exchange(false) || !protocol_) {
++        return;
++    }
++    protocol_->SendStopListening();
++}
++
++void Application::CancelExternalAudioInput() {
++    external_audio_input_ = false;
++    if (protocol_ && protocol_->IsAudioChannelOpened()) {
++        protocol_->CloseAudioChannel();
++    }
++    SetDeviceState(kDeviceStateIdle);
++}
++
+ void Application::SetListeningMode(ListeningMode mode) {
+     listening_mode_ = mode;
+     SetDeviceState(kDeviceStateListening);
+@@ -1116,4 +1183,3 @@ void Application::ResetProtocol() {
+         protocol_.reset();
+     });
+ }
+-
+diff --git a/main/application.h b/main/application.h
+index 7ca7af4..8262302 100644
+--- a/main/application.h
++++ b/main/application.h
+@@ -6,10 +6,12 @@
+ #include <freertos/task.h>
+ #include <esp_timer.h>
+ 
+-#include <string>
+-#include <mutex>
++#include <atomic>
+ #include <deque>
++#include <functional>
+ #include <memory>
++#include <mutex>
++#include <string>
+ 
+ #include "protocol.h"
+ #include "ota.h"
+@@ -112,6 +114,12 @@ public:
+     AecMode GetAecMode() const { return aec_mode_; }
+     void PlaySound(const std::string_view& sound);
+     AudioService& GetAudioService() { return audio_service_; }
++
++    // Feed host-generated Opus into a normal Xiaozhi cloud conversation without a wake word.
++    void BeginExternalAudioInput(std::function<void(bool)>&& on_ready);
++    bool SendExternalAudio(std::unique_ptr<AudioStreamPacket> packet);
++    void FinishExternalAudioInput();
++    void CancelExternalAudioInput();
+     
+     /**
+      * Reset protocol resources (thread-safe)
+@@ -135,6 +143,7 @@ private:
+     std::string last_error_message_;
+     AudioService audio_service_;
+     std::unique_ptr<Ota> ota_;
++    std::atomic<bool> external_audio_input_{false};
+ 
+     bool has_server_time_ = false;
+     bool aborted_ = false;
+diff --git a/main/boards/taiji-pi-s3/config.json b/main/boards/taiji-pi-s3/config.json
+index 5b81784..7af990f 100644
+--- a/main/boards/taiji-pi-s3/config.json
++++ b/main/boards/taiji-pi-s3/config.json
+@@ -5,15 +5,17 @@
+             "name": "taiji-pi-s3",
+             "sdkconfig_append": [
+                 "CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y",
+-                "CONFIG_TAIJIPAI_I2S_TYPE_STD=y"
++                "CONFIG_TAIJIPAI_I2S_TYPE_STD=y",
++                "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y"
+             ]
+         },
+         {
+             "name": "taiji-pi-s3-pdm",
+             "sdkconfig_append": [
+                 "CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y",
+-                "CONFIG_TAIJIPAI_I2S_TYPE_PDM=y"
++                "CONFIG_TAIJIPAI_I2S_TYPE_PDM=y",
++                "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y"
+             ]
+         }
+     ]
+-}
+\ No newline at end of file
++}
+diff --git a/main/boards/viewe-smartring-plus/config.json b/main/boards/viewe-smartring-plus/config.json
+index 0b982d9..ed0e63a 100644
+--- a/main/boards/viewe-smartring-plus/config.json
++++ b/main/boards/viewe-smartring-plus/config.json
+@@ -1 +1 @@
+-{"target":"esp32s3","builds":[{"name":"viewe-smartring-plus","sdkconfig_append":["CONFIG_USE_WECHAT_MESSAGE_STYLE=y","CONFIG_USE_EMOTE_MESSAGE_STYLE=y","CONFIG_MMAP_FILE_NAME_LENGTH=32","CONFIG_FLASH_EXPRESSION_ASSETS=y","CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y","CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/16m.csv\""]}]}
++{"target":"esp32s3","builds":[{"name":"viewe-smartring-plus","sdkconfig_append":["CONFIG_USE_WECHAT_MESSAGE_STYLE=y","CONFIG_USE_EMOTE_MESSAGE_STYLE=y","CONFIG_MMAP_FILE_NAME_LENGTH=32","CONFIG_FLASH_EXPRESSION_ASSETS=y","CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y","CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/16m.csv\"","CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y"]}]}
+diff --git a/main/cloud_message_client.cc b/main/cloud_message_client.cc
+new file mode 100644
+index 0000000..715a7ad
+--- /dev/null
++++ b/main/cloud_message_client.cc
+@@ -0,0 +1,212 @@
++#include "cloud_message_client.h"
++
++#include "board.h"
++#include "local_usb_bridge.h"
++#include "settings.h"
++
++#include <esp_log.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++#include <mqtt.h>
++
++#include <algorithm>
++#include <cctype>
++#include <cerrno>
++#include <cstdlib>
++
++#define TAG "WorkBuddyCloud"
++
++namespace {
++constexpr int kMqttTlsPort = 8883;
++constexpr int kReconnectDelayMs = 5000;
++constexpr size_t kMaxCommandBytes = 4096;
++
++bool IsSafeTopic(const std::string& topic) {
++    return !topic.empty() && topic.size() <= 256 &&
++           topic.find('#') == std::string::npos && topic.find('+') == std::string::npos;
++}
++
++bool IsSafeDeviceId(const std::string& value) {
++    return !value.empty() && value.size() <= 64 &&
++           std::all_of(value.begin(), value.end(), [](unsigned char ch) {
++               return std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.';
++           });
++}
++
++bool ParseEndpoint(const std::string& value, std::string& host, int& port) {
++    std::string endpoint = value;
++    constexpr const char* scheme = "mqtts://";
++    if (endpoint.rfind(scheme, 0) == 0) {
++        endpoint.erase(0, std::char_traits<char>::length(scheme));
++    }
++    if (endpoint.empty() || endpoint.find('/') != std::string::npos) {
++        return false;
++    }
++    port = kMqttTlsPort;
++    const auto separator = endpoint.rfind(':');
++    if (separator != std::string::npos) {
++        host = endpoint.substr(0, separator);
++        const auto port_text = endpoint.substr(separator + 1);
++        char* end = nullptr;
++        errno = 0;
++        const long parsed = std::strtol(port_text.c_str(), &end, 10);
++        if (errno != 0 || end == port_text.c_str() || *end != '\0' || parsed <= 0 || parsed > 65535) {
++            return false;
++        }
++        port = static_cast<int>(parsed);
++    } else {
++        host = endpoint;
++    }
++    // EspMqtt enables certificate-validated TLS on port 8883. Refuse a silent
++    // downgrade because this channel carries device credentials and speech.
++    return !host.empty() && port == kMqttTlsPort;
++}
++}  // namespace
++
++CloudMessageClient& CloudMessageClient::GetInstance() {
++    static CloudMessageClient instance;
++    return instance;
++}
++
++void CloudMessageClient::Start() {
++#if CONFIG_WORKBUDDY_CLOUD_ENABLED
++    if (started_.exchange(true)) {
++        return;
++    }
++    if (!LoadConfiguration()) {
++        ESP_LOGI(TAG, "Cloud push disabled: endpoint is not configured");
++        return;
++    }
++    configured_ = true;
++    xTaskCreate([](void* arg) { static_cast<CloudMessageClient*>(arg)->Run(); },
++                "workbuddy_cloud", 6144, this, 2, nullptr);
++#else
++    ESP_LOGI(TAG, "Cloud push is not included in this firmware profile");
++#endif
++}
++
++bool CloudMessageClient::LoadConfiguration() {
++#if CONFIG_WORKBUDDY_CLOUD_ENABLED
++    Settings settings("workbuddy_cloud", false);
++    endpoint_ = settings.GetString("endpoint", CONFIG_WORKBUDDY_CLOUD_ENDPOINT);
++    username_ = settings.GetString("username", CONFIG_WORKBUDDY_CLOUD_USERNAME);
++    password_ = settings.GetString("password", CONFIG_WORKBUDDY_CLOUD_PASSWORD);
++
++    auto device_id = settings.GetString("device_id", CONFIG_WORKBUDDY_CLOUD_DEVICE_ID);
++    if (device_id.empty()) {
++        device_id = Board::GetInstance().GetUuid();
++    }
++    if (!IsSafeDeviceId(device_id)) {
++        ESP_LOGE(TAG, "Invalid WorkBuddy device id");
++        return false;
++    }
++
++    client_id_ = settings.GetString("client_id", CONFIG_WORKBUDDY_CLOUD_CLIENT_ID);
++    if (client_id_.empty()) {
++        client_id_ = "workbuddy-device-" + device_id;
++    }
++    command_topic_ = settings.GetString(
++        "command_topic", "workbuddy/v1/devices/" + device_id + "/commands");
++    event_topic_ = settings.GetString(
++        "event_topic", "workbuddy/v1/devices/" + device_id + "/events");
++
++    std::string host;
++    int port = 0;
++    if (!ParseEndpoint(endpoint_, host, port)) {
++        if (!endpoint_.empty()) {
++            ESP_LOGE(TAG, "WorkBuddy endpoint must be mqtts://host:8883");
++        }
++        return false;
++    }
++    if (!IsSafeTopic(command_topic_) || !IsSafeTopic(event_topic_)) {
++        ESP_LOGE(TAG, "Invalid WorkBuddy MQTT topic");
++        return false;
++    }
++    return true;
++#else
++    return false;
++#endif
++}
++
++void CloudMessageClient::Run() {
++    while (true) {
++        if (!connected_ && !Connect()) {
++            vTaskDelay(pdMS_TO_TICKS(kReconnectDelayMs));
++            continue;
++        }
++        while (connected_) {
++            vTaskDelay(pdMS_TO_TICKS(1000));
++        }
++        {
++            std::lock_guard<std::mutex> lock(mqtt_mutex_);
++            mqtt_.reset();
++        }
++        vTaskDelay(pdMS_TO_TICKS(kReconnectDelayMs));
++    }
++}
++
++bool CloudMessageClient::Connect() {
++    std::string host;
++    int port = 0;
++    if (!ParseEndpoint(endpoint_, host, port)) {
++        return false;
++    }
++
++    auto client = Board::GetInstance().GetNetwork()->CreateMqtt(1);
++    client->SetKeepAlive(30);
++    client->OnConnected([this]() {
++        connected_ = true;
++        ESP_LOGI(TAG, "Connected to WorkBuddy cloud broker");
++        std::lock_guard<std::mutex> lock(mqtt_mutex_);
++        if (!mqtt_ || !mqtt_->Subscribe(command_topic_, 1)) {
++            ESP_LOGE(TAG, "Failed to subscribe to WorkBuddy command topic");
++            connected_ = false;
++        }
++    });
++    client->OnDisconnected([this]() {
++        connected_ = false;
++        ESP_LOGW(TAG, "WorkBuddy cloud broker disconnected");
++    });
++    client->OnError([](const std::string& error) {
++        ESP_LOGE(TAG, "WorkBuddy MQTT error: %s", error.c_str());
++    });
++    client->OnMessage([this](const std::string& topic, const std::string& payload) {
++        HandleMessage(topic, payload);
++    });
++
++    {
++        std::lock_guard<std::mutex> lock(mqtt_mutex_);
++        mqtt_ = std::move(client);
++    }
++    bool ok = false;
++    {
++        // Connect blocks until the MQTT callback reports success/failure. Do not
++        // hold mqtt_mutex_ here because OnConnected subscribes using the client.
++        Mqtt* active = nullptr;
++        {
++            std::lock_guard<std::mutex> lock(mqtt_mutex_);
++            active = mqtt_.get();
++        }
++        ok = active && active->Connect(host, port, client_id_, username_, password_);
++    }
++    if (!ok) {
++        connected_ = false;
++        ESP_LOGW(TAG, "Unable to connect to WorkBuddy cloud broker");
++    }
++    return ok;
++}
++
++void CloudMessageClient::HandleMessage(const std::string& topic, const std::string& payload) {
++    if (topic != command_topic_ || payload.empty() || payload.size() > kMaxCommandBytes) {
++        return;
++    }
++    LocalUsbBridge::GetInstance().HandleExternalMessage(payload);
++}
++
++bool CloudMessageClient::PublishReply(const std::string& payload) {
++    if (!connected_ || payload.empty() || payload.size() > kMaxCommandBytes) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(mqtt_mutex_);
++    return mqtt_ && mqtt_->Publish(event_topic_, payload, 1);
++}
+diff --git a/main/cloud_message_client.h b/main/cloud_message_client.h
+new file mode 100644
+index 0000000..231789b
+--- /dev/null
++++ b/main/cloud_message_client.h
+@@ -0,0 +1,39 @@
++#pragma once
++
++#include <atomic>
++#include <memory>
++#include <mutex>
++#include <string>
++
++class Mqtt;
++
++// Independent WorkBuddy push channel. It intentionally does not share the
++// official Xiaozhi MQTT/WebSocket session, so normal voice, MCP, OTA and UI
++// behavior remain unchanged.
++class CloudMessageClient {
++public:
++    static CloudMessageClient& GetInstance();
++
++    void Start();
++    bool IsConfigured() const { return configured_; }
++    bool IsConnected() const { return connected_; }
++    bool PublishReply(const std::string& payload);
++
++private:
++    std::unique_ptr<Mqtt> mqtt_;
++    std::mutex mqtt_mutex_;
++    std::atomic<bool> started_{false};
++    std::atomic<bool> configured_{false};
++    std::atomic<bool> connected_{false};
++    std::string endpoint_;
++    std::string client_id_;
++    std::string username_;
++    std::string password_;
++    std::string command_topic_;
++    std::string event_topic_;
++
++    void Run();
++    bool LoadConfiguration();
++    bool Connect();
++    void HandleMessage(const std::string& topic, const std::string& payload);
++};
+diff --git a/main/device_state_machine.cc b/main/device_state_machine.cc
+index 30581de..c01ebf5 100644
+--- a/main/device_state_machine.cc
++++ b/main/device_state_machine.cc
+@@ -78,9 +78,11 @@ bool DeviceStateMachine::IsValidTransition(DeviceState from, DeviceState to) con
+                    to == kDeviceStateWifiConfiguring;
+ 
+         case kDeviceStateConnecting:
+-            // Can go to idle (failed) or listening (success)
++            // USB local playback moves directly from connecting to speaking after the
++            // application task has prepared the decoder.
+             return to == kDeviceStateIdle ||
+-                   to == kDeviceStateListening;
++                   to == kDeviceStateListening ||
++                   to == kDeviceStateSpeaking;
+ 
+         case kDeviceStateListening:
+             // Can go to speaking or idle
+diff --git a/main/local_usb_bridge.cc b/main/local_usb_bridge.cc
+new file mode 100644
+index 0000000..da2d62d
+--- /dev/null
++++ b/main/local_usb_bridge.cc
+@@ -0,0 +1,328 @@
++#include "local_usb_bridge.h"
++
++#include "application.h"
++#include "board.h"
++#include "cloud_message_client.h"
++#include "device_state_machine.h"
++#include "display.h"
++
++#include <cJSON.h>
++#include <driver/usb_serial_jtag.h>
++#include <driver/usb_serial_jtag_vfs.h>
++#include <esp_log.h>
++#include <esp_timer.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++#include <mbedtls/base64.h>
++
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++#ifndef BOARD_TYPE
++#define BOARD_TYPE "unknown-board"
++#endif
++
++LocalUsbBridge& LocalUsbBridge::GetInstance() {
++    static LocalUsbBridge instance;
++    return instance;
++}
++
++void LocalUsbBridge::Start() {
++    usb_serial_jtag_driver_config_t config = {
++        .tx_buffer_size = 4096,
++        .rx_buffer_size = 8192,
++    };
++    if (!usb_serial_jtag_is_driver_installed()) {
++        ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&config));
++    }
++    usb_serial_jtag_vfs_use_driver();
++    ESP_LOGI("WorkBuddyUSB", "USB notification transport ready");
++    // Serial input is best-effort control traffic. Keep it below the Opus worker so an
++    // attached host can never delay normal cloud TTS decoding.
++    xTaskCreate([](void* arg) { static_cast<LocalUsbBridge*>(arg)->Run(); },
++                "workbuddy_usb", 8192, this, 1, nullptr);
++}
++
++void LocalUsbBridge::HandleExternalMessage(const std::string& payload) {
++    Handle(payload);
++}
++
++void LocalUsbBridge::Reply(const std::string& id, const char* type, const char* error) {
++    auto root = cJSON_CreateObject();
++    cJSON_AddStringToObject(root, "id", id.c_str());
++    cJSON_AddNumberToObject(root, "v", 1);
++    cJSON_AddStringToObject(root, "type", type);
++    cJSON_AddStringToObject(root, "firmware", "2.2.3-" BOARD_TYPE "-workbuddy-wb5");
++    cJSON_AddStringToObject(
++        root, "state",
++        DeviceStateMachine::GetStateName(Application::GetInstance().GetDeviceState()));
++    cJSON_AddBoolToObject(root, "local_active", active_.load());
++    if (error) {
++        cJSON_AddStringToObject(root, "error", error);
++    }
++    char* json = cJSON_PrintUnformatted(root);
++    if (json) {
++        printf("\nWBJSON %s\n", json);
++        fflush(stdout);
++        CloudMessageClient::GetInstance().PublishReply(json);
++        cJSON_free(json);
++    }
++    cJSON_Delete(root);
++}
++
++void LocalUsbBridge::Cancel() {
++    if (!active_.exchange(false)) {
++        return;
++    }
++    auto& app = Application::GetInstance();
++    const auto mode = mode_.exchange(UsbBridgeMode::None);
++    waiting_for_cloud_reply_ = false;
++    completion_id_.clear();
++    if (mode == UsbBridgeMode::CloudInput) {
++        app.CancelExternalAudioInput();
++    } else {
++        app.GetAudioService().ResetDecoder();
++        if (app.GetDeviceState() == kDeviceStateSpeaking ||
++            app.GetDeviceState() == kDeviceStateConnecting) {
++            app.SetDeviceState(kDeviceStateIdle);
++        }
++    }
++}
++
++void LocalUsbBridge::OnCloudReplyStarted() {
++    if (active_ && mode_ == UsbBridgeMode::CloudInput) {
++        last_packet_us_ = esp_timer_get_time();
++    }
++}
++
++void LocalUsbBridge::OnCloudReplyFinished() {
++    if (!active_ || mode_ != UsbBridgeMode::CloudInput || !waiting_for_cloud_reply_) {
++        return;
++    }
++    const auto id = completion_id_;
++    active_ = false;
++    mode_ = UsbBridgeMode::None;
++    waiting_for_cloud_reply_ = false;
++    completion_id_.clear();
++    // A cloud reply can otherwise leave the channel or display in listening state.
++    Application::GetInstance().CancelExternalAudioInput();
++    Reply(id, "cloud_done");
++}
++
++void LocalUsbBridge::OnCloudRequestFailed(const char* error) {
++    if (!active_ || mode_ != UsbBridgeMode::CloudInput) {
++        return;
++    }
++    const auto id = completion_id_;
++    active_ = false;
++    mode_ = UsbBridgeMode::None;
++    waiting_for_cloud_reply_ = false;
++    completion_id_.clear();
++    if (!id.empty()) {
++        Reply(id, "error", error);
++    }
++}
++
++void LocalUsbBridge::Run() {
++    std::string line;
++    line.reserve(4096);
++    bool overflow = false;
++    while (true) {
++        char ch;
++        int count = usb_serial_jtag_read_bytes(&ch, 1, pdMS_TO_TICKS(20));
++        if (count == 1) {
++            if (ch == '\n') {
++                if (!overflow && line.rfind("WB:", 0) == 0) {
++                    Handle(line.substr(3));
++                }
++                line.clear();
++                overflow = false;
++            } else if (ch != '\r') {
++                if (line.size() < 4096) {
++                    line.push_back(ch);
++                } else {
++                    overflow = true;
++                }
++            }
++        } else {
++            const int64_t timeout_us = waiting_for_cloud_reply_ ? 90000000 : 15000000;
++            if (active_ && esp_timer_get_time() - last_packet_us_.load() > timeout_us) {
++                last_packet_us_ = esp_timer_get_time();
++                Application::GetInstance().Schedule([this]() { Cancel(); });
++            }
++            vTaskDelay(pdMS_TO_TICKS(10));
++        }
++    }
++}
++
++void LocalUsbBridge::Handle(const std::string& line) {
++    auto root = cJSON_ParseWithLength(line.data(), line.size());
++    if (!root) {
++        return;
++    }
++    auto get = [root](const char* key) -> std::string {
++        auto item = cJSON_GetObjectItemCaseSensitive(root, key);
++        return cJSON_IsString(item) ? item->valuestring : "";
++    };
++    const auto id = get("id");
++    const auto op = get("type");
++    const auto session = get("session_id");
++    if (id.empty() || id.size() > 80) {
++        cJSON_Delete(root);
++        return;
++    }
++
++    auto& app = Application::GetInstance();
++    if (op == "status") {
++        Reply(id, "status");
++    } else if (op == "speak_request") {
++        const auto text = get("text");
++        const bool listen_after = get("event_type") == "question";
++        if (session.empty() || session.size() > 80 || text.size() > 2400) {
++            Reply(id, "error", "invalid_request");
++        } else {
++            app.Schedule([this, id, session, text, listen_after]() {
++                auto& current = Application::GetInstance();
++                if (active_ || current.GetDeviceState() != kDeviceStateIdle) {
++                    Reply(id, "busy", "device_not_idle");
++                    return;
++                }
++                session_ = session;
++                sequence_ = 0;
++                listen_after_ = listen_after;
++                mode_ = UsbBridgeMode::LocalPlayback;
++                last_packet_us_ = esp_timer_get_time();
++                active_ = true;
++                current.SetDeviceState(kDeviceStateConnecting);
++                current.SetDeviceState(kDeviceStateSpeaking);
++                // State-change handling resets the decoder before readiness is acknowledged.
++                current.Schedule([this, id, session, text]() {
++                    if (!active_ || session != session_ ||
++                        Application::GetInstance().GetDeviceState() != kDeviceStateSpeaking) {
++                        Reply(id, "error", "interrupted");
++                        return;
++                    }
++                    Board::GetInstance().GetDisplay()->SetChatMessage("assistant", text.c_str());
++                    Reply(id, "speak_ready");
++                });
++            });
++        }
++    } else if (op == "ask_request") {
++        const auto text = get("text");
++        if (session.empty() || session.size() > 80 || text.empty() || text.size() > 2400) {
++            Reply(id, "error", "invalid_request");
++        } else {
++            app.Schedule([this, id, session, text]() {
++                auto& current = Application::GetInstance();
++                if (active_ || current.GetDeviceState() != kDeviceStateIdle) {
++                    Reply(id, "busy", "device_not_idle");
++                    return;
++                }
++                session_ = session;
++                sequence_ = 0;
++                completion_id_.clear();
++                waiting_for_cloud_reply_ = false;
++                last_packet_us_ = esp_timer_get_time();
++                active_ = true;
++                mode_ = UsbBridgeMode::CloudInput;
++                Board::GetInstance().GetDisplay()->SetChatMessage("user", text.c_str());
++                current.BeginExternalAudioInput([this, id, session](bool ready) {
++                    if (!ready || !active_ || mode_ != UsbBridgeMode::CloudInput ||
++                        session != session_) {
++                        active_ = false;
++                        mode_ = UsbBridgeMode::None;
++                        Reply(id, "error", "cloud_channel_unavailable");
++                        return;
++                    }
++                    Reply(id, "ask_ready");
++                });
++            });
++        }
++    } else if (op == "audio" || op == "input_audio") {
++        auto seq = cJSON_GetObjectItemCaseSensitive(root, "seq");
++        auto encoded = get("data");
++        const bool cloud = op == "input_audio";
++        const auto expected_mode =
++            cloud ? UsbBridgeMode::CloudInput : UsbBridgeMode::LocalPlayback;
++        const auto expected_state = cloud ? kDeviceStateListening : kDeviceStateSpeaking;
++        if (!active_ || mode_ != expected_mode || session != session_ ||
++            app.GetDeviceState() != expected_state) {
++            Reply(id, "error", "session_inactive");
++        } else if (!cJSON_IsNumber(seq) || seq->valuedouble != sequence_ || encoded.empty() ||
++                   encoded.size() > 1800) {
++            Reply(id, "error", "invalid_packet");
++        } else {
++            std::vector<uint8_t> payload(1350);
++            size_t decoded = 0;
++            int result = mbedtls_base64_decode(
++                payload.data(), payload.size(), &decoded,
++                reinterpret_cast<const unsigned char*>(encoded.data()), encoded.size());
++            if (result != 0 || decoded == 0 || decoded > 1275) {
++                Reply(id, "error", "invalid_opus");
++            } else {
++                payload.resize(decoded);
++                auto packet = std::make_unique<AudioStreamPacket>(AudioStreamPacket{
++                    .sample_rate = cloud ? 16000 : 24000,
++                    .frame_duration = 60,
++                    .timestamp = 0,
++                    .payload = std::move(payload),
++                });
++                const bool accepted =
++                    cloud ? app.SendExternalAudio(std::move(packet))
++                          : app.GetAudioService().PushPacketToDecodeQueue(std::move(packet), false);
++                if (accepted) {
++                    sequence_++;
++                    last_packet_us_ = esp_timer_get_time();
++                    Reply(id, cloud ? "input_ack" : "audio_ack");
++                } else {
++                    Reply(id, "busy", "audio_queue_full");
++                }
++            }
++        }
++    } else if (op == "input_stop") {
++        if (!active_ || mode_ != UsbBridgeMode::CloudInput || session != session_) {
++            Reply(id, "error", "session_inactive");
++        } else {
++            completion_id_ = id;
++            waiting_for_cloud_reply_ = true;
++            last_packet_us_ = esp_timer_get_time();
++            app.Schedule([]() { Application::GetInstance().FinishExternalAudioInput(); });
++        }
++    } else if (op == "tts_stop") {
++        if (!active_ || session != session_) {
++            Reply(id, "error", "session_inactive");
++        } else {
++            app.GetAudioService().WaitForPlaybackQueueEmpty();
++            vTaskDelay(pdMS_TO_TICKS(150));
++            app.Schedule([this, id, session]() {
++                if (!active_ || session != session_) {
++                    Reply(id, "error", "interrupted");
++                    return;
++                }
++                active_ = false;
++                mode_ = UsbBridgeMode::None;
++                Application::GetInstance().SetDeviceState(kDeviceStateIdle);
++                const bool listen_after = listen_after_;
++                Application::GetInstance().Schedule([this, id, listen_after]() {
++                    Reply(id, "speak_done");
++                    if (listen_after) {
++                        Application::GetInstance().ToggleChatState();
++                    }
++                });
++            });
++        }
++    } else if (op == "cancel") {
++        if (session != session_) {
++            Reply(id, "error", "session_mismatch");
++        } else {
++            app.Schedule([this, id]() {
++                Cancel();
++                Reply(id, "cancelled");
++            });
++        }
++    } else {
++        Reply(id, "error", "unknown_type");
++    }
++    cJSON_Delete(root);
++}
+diff --git a/main/local_usb_bridge.h b/main/local_usb_bridge.h
+new file mode 100644
+index 0000000..f1242e5
+--- /dev/null
++++ b/main/local_usb_bridge.h
+@@ -0,0 +1,44 @@
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <string>
++
++enum class UsbBridgeMode : int {
++    None,
++    LocalPlayback,
++    CloudInput,
++};
++
++class LocalUsbBridge {
++public:
++    static LocalUsbBridge& GetInstance();
++
++    void Start();
++    void HandleExternalMessage(const std::string& payload);
++    bool IsActive() const { return active_.load(); }
++    bool IsLocalPlaybackActive() const {
++        return mode_.load() == UsbBridgeMode::LocalPlayback;
++    }
++    bool IsCloudInputActive() const {
++        return active_.load() && mode_.load() == UsbBridgeMode::CloudInput;
++    }
++    void Cancel();  // Application main task only.
++    void OnCloudReplyStarted();
++    void OnCloudReplyFinished();
++    void OnCloudRequestFailed(const char* error);
++
++private:
++    std::atomic<bool> active_{false};
++    std::atomic<UsbBridgeMode> mode_{UsbBridgeMode::None};
++    std::atomic<bool> waiting_for_cloud_reply_{false};
++    std::atomic<int64_t> last_packet_us_{0};
++    std::string session_;
++    int sequence_ = 0;
++    bool listen_after_ = false;
++    std::string completion_id_;
++
++    void Run();
++    void Handle(const std::string& line);
++    void Reply(const std::string& id, const char* type, const char* error = nullptr);
++};
+diff --git a/main/main.cc b/main/main.cc
+index f7e8bc3..cd5d23d 100644
+--- a/main/main.cc
++++ b/main/main.cc
+@@ -8,6 +8,8 @@
+ #include <freertos/task.h>
+ 
+ #include "application.h"
++#include "local_usb_bridge.h"
++#include "cloud_message_client.h"
+ 
+ #define TAG "main"
+ 
+@@ -25,5 +27,7 @@ extern "C" void app_main(void)
+     // Initialize and run the application
+     auto& app = Application::GetInstance();
+     app.Initialize();
++    LocalUsbBridge::GetInstance().Start();
++    CloudMessageClient::GetInstance().Start();
+     app.Run();  // This function runs the main event loop and never returns
+ }
+diff --git a/package-workbuddy.ps1 b/package-workbuddy.ps1
+new file mode 100644
+index 0000000..ba3259e
+--- /dev/null
++++ b/package-workbuddy.ps1
+@@ -0,0 +1,81 @@
++param(
++    [string]$OutputRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) 'delivery\smart-ring-pluss-workbuddy-wb5')
++)
++
++$ErrorActionPreference = 'Stop'
++$projectRoot = $PSScriptRoot
++$toolchainRoot = Join-Path (Split-Path $projectRoot -Parent) 'fwb'
++$idfPython = Join-Path $toolchainRoot 'tools\python_env\idf5.5_py3.12_env\Scripts\python.exe'
++
++if (-not (Test-Path -LiteralPath $idfPython)) {
++    throw 'ESP-IDF packaging tools are missing. Build the firmware toolchain first.'
++}
++
++$profiles = @(
++    @{
++        Build = 'build-workbuddy-viewe-smartring-plus'
++        Output = '01-viewe-smartring-plus-new-hardware'
++        Assets = 'expression_assets.bin'
++    },
++    @{
++        Build = 'build-workbuddy-taiji-pi-s3-pdm'
++        Output = '02-taiji-pi-s3-pdm-old-hardware'
++        Assets = 'generated_assets.bin'
++    }
++)
++
++New-Item -ItemType Directory -Force -Path $OutputRoot | Out-Null
++Copy-Item -LiteralPath (Join-Path $projectRoot 'WORKBUDDY_FLASH_README.txt') `
++    -Destination (Join-Path $OutputRoot 'README.txt') -Force
++
++foreach ($profile in $profiles) {
++    $build = Join-Path $projectRoot $profile.Build
++    $output = Join-Path $OutputRoot $profile.Output
++    $bootloaderOutput = Join-Path $output 'bootloader'
++    $partitionOutput = Join-Path $output 'partition_table'
++    New-Item -ItemType Directory -Force -Path $bootloaderOutput, $partitionOutput | Out-Null
++
++    $required = @(
++        'bootloader\bootloader.bin',
++        'partition_table\partition-table.bin',
++        'ota_data_initial.bin',
++        'xiaozhi.bin',
++        $profile.Assets,
++        'flash_args',
++        'flasher_args.json'
++    )
++    foreach ($relativePath in $required) {
++        $source = Join-Path $build $relativePath
++        if (-not (Test-Path -LiteralPath $source)) {
++            throw "Missing build artifact: $source"
++        }
++        $destination = Join-Path $output $relativePath
++        Copy-Item -LiteralPath $source -Destination $destination -Force
++    }
++
++    $merged = Join-Path $output 'merged-flash-16MB.bin'
++    & $idfPython -m esptool --chip esp32s3 merge_bin -o $merged `
++        --flash_mode dio --flash_size 16MB --flash_freq 80m `
++        0x0 (Join-Path $build 'bootloader\bootloader.bin') `
++        0x8000 (Join-Path $build 'partition_table\partition-table.bin') `
++        0xd000 (Join-Path $build 'ota_data_initial.bin') `
++        0x20000 (Join-Path $build 'xiaozhi.bin') `
++        0x800000 (Join-Path $build $profile.Assets)
++    if ($LASTEXITCODE -ne 0) {
++        throw "Failed to merge firmware for $($profile.Output)"
++    }
++}
++
++$hashes = Get-ChildItem -LiteralPath $OutputRoot -Recurse -File |
++    Where-Object { $_.Name -ne 'SHA256SUMS.txt' } |
++    Sort-Object FullName |
++    ForEach-Object {
++        $relative = [IO.Path]::GetRelativePath($OutputRoot, $_.FullName).Replace('\', '/')
++        $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
++        "$hash  $relative"
++    }
++Set-Content -LiteralPath (Join-Path $OutputRoot 'SHA256SUMS.txt') -Value $hashes -Encoding utf8
++
++$zipPath = "$OutputRoot.zip"
++Compress-Archive -LiteralPath $OutputRoot -DestinationPath $zipPath -Force
++Write-Host "Delivery package: $zipPath"
+diff --git a/sdkconfig.defaults.workbuddy-taiji-pdm b/sdkconfig.defaults.workbuddy-taiji-pdm
+new file mode 100644
+index 0000000..abae44c
+--- /dev/null
++++ b/sdkconfig.defaults.workbuddy-taiji-pdm
+@@ -0,0 +1,10 @@
++CONFIG_BOARD_TYPE_TAIJI_PI_S3=y
++CONFIG_TAIJIPAI_I2S_TYPE_PDM=y
++# CONFIG_TAIJIPAI_I2S_TYPE_STD is not set
++CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
++CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
++# CONFIG_ESP_CONSOLE_UART_DEFAULT is not set
++CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
++CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
++CONFIG_LANGUAGE_ZH_CN=y
++CONFIG_WORKBUDDY_CLOUD_ENABLED=y
+diff --git a/sdkconfig.defaults.workbuddy-viewe b/sdkconfig.defaults.workbuddy-viewe
+new file mode 100644
+index 0000000..e8e604d
+--- /dev/null
++++ b/sdkconfig.defaults.workbuddy-viewe
+@@ -0,0 +1,13 @@
++CONFIG_BOARD_TYPE_VIEWE_SMARTRING_PLUS=y
++CONFIG_USE_EMOTE_MESSAGE_STYLE=y
++CONFIG_MMAP_FILE_NAME_LENGTH=32
++CONFIG_FLASH_EXPRESSION_ASSETS=y
++CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
++CONFIG_PARTITION_TABLE_CUSTOM=y
++CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions/v2/16m.csv"
++CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
++# CONFIG_ESP_CONSOLE_UART_DEFAULT is not set
++CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
++CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
++CONFIG_LANGUAGE_ZH_CN=y
++CONFIG_WORKBUDDY_CLOUD_ENABLED=y
+-- 
+2.52.0.windows.1
+
